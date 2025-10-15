@@ -23,7 +23,7 @@ logging.basicConfig(
 # CONFIGURAÇÕES PRINCIPAIS
 # ===============================
 # Caminhos (ajuste pro seu caso)
-dicom_input = r"./input/DICOM-9986410"
+dicom_input = r"input\Serie-02"
 # dicom_input = r"./input/DICOM-5480025"
 nifti_output = r"./output/img-ANON"
 segmentation_output = r"./output/output_ANON"
@@ -65,8 +65,6 @@ dcm2niix_cmd = [
     dicom_input,
 ]
 
-
-import subprocess
 
 try:
 
