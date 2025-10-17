@@ -2,4 +2,4 @@ venv
 input
 output
 .vscode
-.log
+*.log
