@@ -72,7 +72,7 @@ def find_best_series(temp_dir):
     highest_score = -float('inf') # Começa com a menor pontuação possível
 
     # Palavras-chave de prioridade (pontuação positiva)
-    GOOD_KEYWORDS = ["AXIAL", "HELICAL", "TORAX", "THORAX", "CHEST", "ABDOMEN", "PELVIS", "MEDIASTINO", "P.MOLES", "SOFT"]
+    GOOD_KEYWORDS = ["ARTERIAL","SEM CONTRASTE","PRE CONTRASTE","TORAX/ABDOME", "TORAX", "THORAX", "CHEST", "ABDOMEN", "PELVIS", "MEDIASTINO", "BACIA P. MOLES", "SOFT", "PRE-CONTRASTE", "P.MOLES","ABDOME"]
     # Palavras-chave de exclusão (pontuação negativa muito alta)
     BAD_KEYWORDS = ["SCOUT", "LOCALIZER", "TOPOGRAM", "CALIBRATION", "P.OSSEA", "BONE", "DOSE", "SECONDARY", "MPR", "MIP", "RECON", "DERIVED"]
 
@@ -176,7 +176,7 @@ def main():
   
     # --- (1) CAMINHOS FIXOS (Como estava antes) ---
     # Define os caminhos de entrada e saída. A entrada é o ZIP anonimizado.
-    zip_input_file = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\ANONIMIZADOR-FINAL\output_anonimizado\Exame_06.zip"
+    zip_input_file = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\ANONIMIZADOR-FINAL\output_anonimizado\Exame_15.zip"
     nifti_output = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\TOTALSEGMENTATOR\output\img-ANON"
     segmentation_output = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\TOTALSEGMENTATOR\output\output_ANON"
 
