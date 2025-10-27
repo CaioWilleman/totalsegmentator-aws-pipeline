@@ -77,7 +77,7 @@ def find_best_series(temp_dir):
     # Palavras-chave de prioridade (pontuação positiva)
     GOOD_KEYWORDS = ["ARTERIAL","SEM CONTRASTE","PRE CONTRASTE","TORAX/ABDOME", "TORAX", "THORAX", "CHEST", "ABDOMEN", "PELVIS", "MEDIASTINO", "BACIA P. MOLES", "SOFT", "PRE-CONTRASTE", "P.MOLES","ABDOME"]
     # Palavras-chave de exclusão (pontuação negativa muito alta)
-    BAD_KEYWORDS = ["SCOUT","SAG","COR", "LOCALIZER", "TOPOGRAM", "CALIBRATION", "P.OSSEA", "BONE", "DOSE", "SECONDARY", "MPR", "MIP", "RECON", "DERIVED"]
+    BAD_KEYWORDS = ["COR","SCOUT","SAG", "LOCALIZER", "TOPOGRAM", "CALIBRATION", "P.OSSEA", "BONE", "DOSE", "SECONDARY", "MPR", "MIP", "RECON", "DERIVED"]
 
     logging.info("  Calculando pontuação para cada série candidata...")
     for series in candidate_series:
