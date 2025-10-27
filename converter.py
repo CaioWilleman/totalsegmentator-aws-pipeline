@@ -7,6 +7,9 @@ import logging
 import shutil
 import zipfile
 import pydicom
+import boto3
+
+s3_client = boto3.client('s3')
 
 timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 log_filename = f"segmentador_{timestamp}.log"
@@ -168,130 +171,117 @@ def run_command(command_list, log_message):
         logging.error(f"❌ Erro inesperado ao executar {command_list[0]}: {e}")
         sys.exit(1)
 
-def main():       
+ # ===============================
+# FUNÇÃO PRINCIPAL (MAIN) - VERSÃO DE NUVEM
+# ===============================
+def main():
     """
-    Orquestra o pipeline completo:
-    Descompacta ZIP -> Encontra Melhor Série -> Converte para NIfTI -> Segmenta -> Limpa.
+    Orquestra o pipeline completo (rodando dentro do AWS Batch):
+    1. Lê os caminhos de S3 das Variáveis de Ambiente.
+    2. Baixa o ZIP anonimizado do S3.
+    3. Descompacta e Encontra a Melhor Série.
+    4. Converte para NIfTI (dcm2niix).
+    5. Segmenta (TotalSegmentator).
+    6. Faz o upload das máscaras de segmentação para o S3.
+    7. Limpa tudo.
     """
-  
-    # --- (1) CAMINHOS FIXOS (Como estava antes) ---
-    # Define os caminhos de entrada e saída. A entrada é o ZIP anonimizado.
-    zip_input_file = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\ANONIMIZADOR-FINAL\output_anonimizado\Exame_15.zip"
-    nifti_output = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\TOTALSEGMENTATOR\output\img-ANON"
-    segmentation_output = r"C:\Users\AIHO\Desktop\AIHO-IMAGES-FILTER\TOTALSEGMENTATOR\output\output_ANON"
+    logging.info("--- INICIANDO JOB DE SEGMENTAÇÃO NO AWS BATCH ---")
 
-    # Nome do arquivo de saída do dcm2niix
-    output_name = "converted_image"
-
-    # Define um nome para a pasta de trabalho temporária
-    temp_dicom_dir = r"./temp_dicom_work"
-
-   # Garante que a pasta temporária esteja limpa antes de começar.
-    if os.path.exists(temp_dicom_dir):
-        shutil.rmtree(temp_dicom_dir)
-
-    # --- ETAPA 0: Descompactar o ZIP ---
-    logging.info(f"🔄 Descompactando '{zip_input_file}' para '{temp_dicom_dir}'...")
-
+    # --- 1. LER O "ENVELOPE" (Variáveis de Ambiente) ---
     try:
-        # Abre o arquivo ZIP em modo de leitura ('r').
-        with zipfile.ZipFile(zip_input_file, 'r') as zip_ref:
-            # Extrai todo o conteúdo para a pasta temporária.
+        # A Lambda 2 (Anonimizador) que vai "preencher" isso para nós
+        input_bucket = os.environ['INPUT_S3_BUCKET']
+        input_key = os.environ['INPUT_S3_KEY']
+        output_bucket = os.environ['OUTPUT_S3_BUCKET']
+        output_prefix = os.environ['OUTPUT_S3_PREFIX']
+    except KeyError as e:
+        logging.error(f"❌ ERRO CRÍTICO: Variável de ambiente não definida: {e}! O Job não pode continuar.")
+        sys.exit(1)
+
+    # --- 2. DEFINIR CAMINHOS DE TRABALHO TEMPORÁRIOS ---
+    # (Dentro do contêiner Docker, tudo acontece na pasta /tmp/)
+    zip_filename = os.path.basename(input_key)
+    temp_zip_path = f"/tmp/{zip_filename}"
+    temp_dicom_dir = "/tmp/dicom_work"
+    temp_nifti_dir = "/tmp/nifti_output"
+    temp_segmentation_dir = "/tmp/segmentation_output"
+    output_nifti_name = "converted_image"
+
+    # Garante que as pastas temporárias estejam limpas
+    if os.path.exists(temp_dicom_dir): shutil.rmtree(temp_dicom_dir)
+    if os.path.exists(temp_nifti_dir): shutil.rmtree(temp_nifti_dir)
+    if os.path.exists(temp_segmentation_dir): shutil.rmtree(temp_segmentation_dir)
+    os.makedirs(temp_dicom_dir, exist_ok=True)
+    
+    try:
+        # --- ETAPA 0: Baixar o ZIP do S3 ---
+        logging.info(f"🔄 Baixando '{input_key}' do balde '{input_bucket}'...")
+        s3_client.download_file(input_bucket, input_key, temp_zip_path)
+        
+        # --- ETAPA 1: Descompactar ---
+        logging.info(f"🔄 Descompactando para '{temp_dicom_dir}'...")
+        with zipfile.ZipFile(temp_zip_path, 'r') as zip_ref:
             zip_ref.extractall(temp_dicom_dir)
         logging.info("✅ Descompactação concluída!")
+
+        # --- ETAPA 2: Encontrar a Série Principal ---
+        best_series_folder = find_best_series(temp_dicom_dir)
+        if best_series_folder is None: sys.exit(1)
+
+        # --- ETAPA 3: Converter DICOM -> NIfTI ---
+        dcm2niix_cmd = [
+            "dcm2niix", "-z", "y",
+            "-o", temp_nifti_dir,
+            "-f", output_nifti_name,
+            best_series_folder
+        ]
+        run_command(dcm2niix_cmd, "🔄 Convertendo DICOM para NIfTI (dcm2niix)...")
+
+        # --- ETAPA 4: Rodar o TotalSegmentator ---
+        nifti_file_path = os.path.join(temp_nifti_dir, output_nifti_name + ".nii.gz")
+        if not os.path.exists(nifti_file_path):
+            raise Exception(f"Arquivo NIfTI não encontrado em: {nifti_file_path}")
+        
+        rois_de_interesse = [
+            "aorta", "brachiocephalic_trunk", "subclavian_artery_left"
+        ]
+        totalseg_cmd = [
+            "TotalSegmentator", 
+            "-i", nifti_file_path,
+            "-o", temp_segmentation_dir, # Salva na pasta temporária
+            "--fast",
+            "--roi_subset"
+        ] + rois_de_interesse
+        run_command(totalseg_cmd, "🚀 Rodando TotalSegmentator...")
+
+        # --- ETAPA 5: Upload dos Resultados (As Máscaras) ---
+        logging.info(f"📤 Fazendo upload das segmentações para s3://{output_bucket}/{output_prefix}/")
+        
+        # Encontra todos os arquivos .nii.gz na pasta de saída temporária
+        for filename in os.listdir(temp_segmentation_dir):
+            if filename.endswith(".nii.gz"):
+                local_file_path = os.path.join(temp_segmentation_dir, filename)
+                # Monta o caminho final no S3 (ex: Exame_01/aorta.nii.gz)
+                output_s3_key = os.path.join(output_prefix, filename)
+                
+                s3_client.upload_file(local_file_path, output_bucket, output_s3_key)
+                logging.info(f"  -> Upload de '{filename}' concluído.")
+
     except Exception as e:
-        logging.error(f"❌ Falha ao descompactar o arquivo ZIP: {e}")
-        sys.exit(1)
-
-    # --- ETAPA 1: Encontrar a Série Principal ---
-    # Chama nossa função inteligente para analisar as pastas e retornar o caminho da melhor.
-    best_series_folder = find_best_series(temp_dicom_dir)
-    if best_series_folder is None:
-        sys.exit(1) #
-
-    # --- ETAPA 2: Converter DICOM -> NIfTI ---
-    # Monta a lista de argumentos para o comando dcm2niix.
-    dcm2niix_cmd = [
-        "dcm2niix",
-        "-z", "y",
-        "-o",nifti_output,
-        "-f",output_name,
-        best_series_folder
-
-    ]
+        logging.error(f"❌ Falha GERAL no processamento do Job. Erro: {e}", exc_info=True)
+        sys.exit(1) # Faz o Job do Batch falhar
     
-    # Chama nossa função helper para executar o comando de forma segura.
-    run_command(dcm2niix_cmd, "🔄 Convertendo DICOM para NIfTI usando dcm2niix...")
+    finally:
+        # --- ETAPA 6: Limpeza Final ---
+        logging.info(f"🧹 Limpando pastas de trabalho temporárias...")
+        if os.path.exists(temp_dicom_dir): shutil.rmtree(temp_dicom_dir)
+        if os.path.exists(temp_nifti_dir): shutil.rmtree(temp_nifti_dir)
+        if os.path.exists(temp_segmentation_dir): shutil.rmtree(temp_segmentation_dir)
+        if os.path.exists(temp_zip_path): os.remove(temp_zip_path)
 
-    try:
-        if os.path.exists(nifti_output):
-            shutil.rmtree(nifti_output)
-        os.makedirs(nifti_output, exist_ok=True)
-
-        result = subprocess.run(dcm2niix_cmd, check=True, capture_output=True, text=True)
-        logging.info("✅ Conversão concluída com sucesso!")
-        if result.stdout:
-            logging.info(result.stdout)
-        if result.stderr:
-            logging.warning(result.stderr)
-
-    except subprocess.CalledProcessError as e:
-        logging.error(f"❌ Erro ao converter com dcm2niix: {e}")
-        if e.stdout:
-            logging.info(e.stdout)
-        if e.stderr:
-            logging.error(e.stderr)
-        sys.exit(1)
-
-    # --- ETAPA 3: Rodar o TotalSegmentator ---
-    # Monta o caminho completo para o arquivo NIfTI que o dcm2niix acabou de criar.
-    nifti_file = os.path.join(nifti_output, output_name + ".nii.gz")
-    # Verifica se o arquivo NIfTI realmente foi criado.
-    if not os.path.exists(nifti_file):
-        logging.error(f"❌ Arquivo NIfTI não encontrado em: {nifti_file}. Verifique o output do dcm2niix.")
-        sys.exit(1)
-
-    logging.info(f"✅ Arquivo NIfTI pronto para segmentação: {nifti_file}")
-
-
-    logging.info("Rodando TotalSegmentator... isso pode levar alguns minutos ⏳")
-
-
-    os.makedirs(segmentation_output, exist_ok=True)
-
-    # Define a lista de ROIs (Regiões de Interesse) que queremos segmentar.
-    # Isso economiza tempo e memória. Adapte conforme sua necessidade.
-    rois_de_interesse = [
-        "aorta", 
-        "brachiocephalic_trunk", 
-        "subclavian_artery_left"
-    ]
-
-    # Monta a lista de argumentos para o comando TotalSegmentator.
-    totalseg_cmd = ["TotalSegmentator", 
-                    "-i", nifti_file,
-                    "-o", segmentation_output,
-                    "--roi_subset"] + rois_de_interesse
-
-    # Chama nossa função helper para executar o comando de forma segura.
-    run_command(totalseg_cmd, "🚀 Rodando TotalSegmentator... isso pode levar alguns minutos ⏳")
-
-    try:
-        subprocess.run(totalseg_cmd, check=True)
-        logging.info("✅ Segmentação concluída com sucesso!")
-    except subprocess.CalledProcessError as e:
-        logging.info(f"❌ Erro ao rodar o TotalSegmentator: {e}")
-
-    # --- Ponto de Entrada do Script ---
-    # Garante que a função `main()` só será executada quando rodamos este arquivo diretamente.
-    logging.info(f"🧹 Limpando pasta de trabalho temporária: '{temp_dicom_dir}'")
-    if os.path.exists(temp_dicom_dir):
-        shutil.rmtree(temp_dicom_dir)
-
-logging.info("🎉 Pipeline concluído!")
+    logging.info("🎉 Pipeline de segmentação concluído com sucesso!")
 
 # --- Ponto de Entrada do Script ---
-# Garante que a função `main()` só será executada quando rodamos este arquivo diretamente.
 if __name__ == "__main__":
     main()
-
+   
