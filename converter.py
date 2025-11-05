@@ -8,8 +8,11 @@ import shutil
 import zipfile
 import pydicom
 import boto3
+import json
+import time
 
-s3_client = boto3.client('s3')
+s3_client = boto3.client('s3', region_name="us-east-1")
+eb_client = boto3.client('events', region_name="us-east-1")
 
 timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 log_filename = f"segmentador_{timestamp}.log"
@@ -19,10 +22,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.FileHandler(f"./log/{log_filename}", mode="w", encoding="utf-8"),
-        logging.StreamHandler(),  # Isso mantém a saída no terminal também
-    ],
+    # handlers=[
+    #     logging.FileHandler(f"./log/{log_filename}", mode="w", encoding="utf-8"),
+    #     logging.StreamHandler(),  # Isso mantém a saída no terminal também
+    # ],
 )
 
 
@@ -193,10 +196,25 @@ def main():
         input_bucket = os.environ['INPUT_S3_BUCKET']
         input_key = os.environ['INPUT_S3_KEY']
         output_bucket = os.environ['OUTPUT_S3_BUCKET']
-        output_prefix = os.environ['OUTPUT_S3_PREFIX']
+        exame_type = os.environ['EXAME_TYPE']
+        event_bus_name = os.environ['EVENT_BUS_NAME']
+        exame_id = os.environ['EXAME_ID']
+       
     except KeyError as e:
         logging.error(f"❌ ERRO CRÍTICO: Variável de ambiente não definida: {e}! O Job não pode continuar.")
+        logging.error(" Verifique a configuração do 'Transformador de Entrada' no EventBridge.")
         sys.exit(1)
+
+    # --- GERAR O CAMINHO DE SAÍDA DINÂMICO ---
+    # Pega o diretório do arquivo ZIP de entrada
+    # Ex: "pasta/hash123"
+    input_directory = os.path.dirname(input_key)
+
+        # Cria o prefixo de saída dentro desse mesmo diretório
+    # Ex: "pasta/hash123/resultados/segmentacoes"
+    output_prefix = os.path.join(input_directory, "resultados", "segmentacoes")
+
+    logging.info(f"Caminho de saída dinâmico definido para: s3://{output_bucket}/{output_prefix}/")
 
     # --- 2. DEFINIR CAMINHOS DE TRABALHO TEMPORÁRIOS ---
     # (Dentro do contêiner Docker, tudo acontece na pasta /tmp/)
@@ -206,6 +224,8 @@ def main():
     temp_nifti_dir = "/tmp/nifti_output"
     temp_segmentation_dir = "/tmp/segmentation_output"
     output_nifti_name = "converted_image"
+
+    nifti_file_path = os.path.join(temp_nifti_dir, output_nifti_name + ".nii.gz")
 
     # Garante que as pastas temporárias estejam limpas
     if os.path.exists(temp_dicom_dir): shutil.rmtree(temp_dicom_dir)
@@ -257,15 +277,44 @@ def main():
         # --- ETAPA 5: Upload dos Resultados (As Máscaras) ---
         logging.info(f"📤 Fazendo upload das segmentações para s3://{output_bucket}/{output_prefix}/")
         
-        # Encontra todos os arquivos .nii.gz na pasta de saída temporária
+        
+        files_uploaded_count = 0
         for filename in os.listdir(temp_segmentation_dir):
             if filename.endswith(".nii.gz"):
                 local_file_path = os.path.join(temp_segmentation_dir, filename)
-                # Monta o caminho final no S3 (ex: Exame_01/aorta.nii.gz)
                 output_s3_key = os.path.join(output_prefix, filename)
                 
                 s3_client.upload_file(local_file_path, output_bucket, output_s3_key)
                 logging.info(f"  -> Upload de '{filename}' concluído.")
+                files_uploaded_count += 1
+        
+        if files_uploaded_count == 0:
+            logging.warning("⚠️ Nenhum arquivo  foi encontrado.")
+
+        # --- FIM DO LOOP ---
+
+        # --- ETAPA 5.5: Disparar Evento (Refatorado - Envia a PASTA) ---
+        logging.info("📤 Disparando evento 'SegmentacaoProntaParaAnalise'...")
+        
+     
+        uri_da_pasta_de_segmentacao = f"s3://{output_bucket}/{output_prefix}/"
+
+        
+        next_payload = {
+            "EXAME_ID": exame_id,
+            "URI_OF_SEGMENTED_FILES": uri_da_pasta_de_segmentacao,
+            "EXAM_TYPE": exame_type
+        }
+        
+        eb_client.put_events(
+            Entries=[{
+                "EventBusName": event_bus_name,
+                "Source": "radiolytics.segmentator",
+                "DetailType": "SegmentacaoProntaParaAnalise",
+                "Detail": json.dumps(next_payload)
+            }]
+        )
+        logging.info("✅ Evento enviado para o Analisador.")
 
     except Exception as e:
         logging.error(f"❌ Falha GERAL no processamento do Job. Erro: {e}", exc_info=True)

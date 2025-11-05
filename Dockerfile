@@ -1,28 +1,30 @@
-# 1. A Base: Começa com Python 3.12 (o que a gente sabe que funciona)
+# 1. A Base: Começa com Python 3.12
 FROM python:3.12-slim
 
 # 2. A Pasta de Trabalho
 WORKDIR /app
 
-RUN mkdir log
-
 # 3. Instalando Ferramentas do Linux (dcm2niix)
-# Precisamos disso para o converter.py
 RUN apt-get update && apt-get install -y \
     dcm2niix \
  && rm -rf /var/lib/apt/lists/*
 
-# 4. A Lista de Compras
-# Copia o requirements.txt (que agora tem TotalSegmentator, pydicom, nibabel)
+# 4. A Instalação "Pequena" (Nossas ferramentas)
+# Instala as bibliotecas leves PRIMEIRO. O Docker vai salvar (cache) esta camada.
+RUN pip install --no-cache-dir pydicom nibabel boto3
+
+# 5. A Lista de Compras do "Monstro"
+# Copia o requirements.txt (que agora SÓ tem "TotalSegmentator")
 COPY requirements.txt .
 
-# 5. A Instalação Python (Este passo vai demorar!)
-# Instala TUDO o que a gente precisa
+# 6. A Instalação "Monstro" (Este passo vai demorar!)
+# Agora, em um passo SEPARADO, ele instala o TotalSegmentator e suas dependências.
+# Se este passo falhar, da próxima vez o build começa DAQUI.
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 6. O Código
-# Copia o nosso "cérebro"
+# 7. O Código
 COPY converter.py .
 
-# 7. O Comando
-ENTRYPOINT ["python", "converter.py"]
+# 8. O Comando
+CMD ["python", "converter.py"] 
+# (Trocamos para CMD como a gente já tinha alinhado)
