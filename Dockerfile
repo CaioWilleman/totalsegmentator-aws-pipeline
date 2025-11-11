@@ -7,6 +7,7 @@ WORKDIR /app
 # 3. Instalando Ferramentas do Linux (dcm2niix)
 RUN apt-get update && apt-get install -y \
     dcm2niix \
+    libgdcm-tools\
  && rm -rf /var/lib/apt/lists/*
 
 # 4. A Instalação "Pequena" (Nossas ferramentas)

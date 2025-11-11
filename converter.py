@@ -1,3 +1,19 @@
+"""
+Script de Segmentação do Pipeline de Imagens - AWS Batch
+
+Este script é o "cérebro" do job de segmentação que roda no AWS Batch.
+Sua função é:
+1. Baixar um ZIP de exames DICOM anonimizados do S3.
+2. Descompactar o ZIP.
+3. Encontrar a(s) série(s) de imagens mais relevante(s) para segmentação.
+4. Lidar com casos de "empate" (ex: múltiplas séries 'VOLUME STD' para o mesmo exame).
+5. Descompactar imagens (ex: JPEG-LS) usando 'gdcmconv'.
+6. Converter a(s) série(s) de DICOM para NIfTI (formato .nii.gz) usando 'dcm2niix'.
+7. Decidir quais ROIs (vasos) segmentar com base no Protocol Name (ex: 1 para Lombar, 3 para Torácica).
+8. Rodar o 'TotalSegmentator' para extrair as máscaras desses ROIs.
+9. Salvar as máscaras NIfTI no S3, organizadas em pastas pelo Protocol Name.
+10. Disparar um evento no EventBridge para o próximo passo do pipeline (Analisador).
+"""
 from datetime import datetime
 import nibabel as nib
 import os
@@ -11,13 +27,16 @@ import boto3
 import json
 import time
 
+# --- Configuração de Clientes AWS ---
+# É uma boa prática definir clientes no escopo global se a região for fixa.
 s3_client = boto3.client('s3', region_name="us-east-1")
 eb_client = boto3.client('events', region_name="us-east-1")
 
 timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 log_filename = f"segmentador_{timestamp}.log"
 
-
+# --- Configuração do Logging ---
+# Configura o log para ser formatado e fácil de ler no CloudWatch.
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -28,13 +47,41 @@ logging.basicConfig(
     # ],
 )
 
+def find_relevant_series_list(temp_dir):
+    """
+    Identifica as séries DICOM mais relevantes para segmentação em um diretório.
 
-def find_best_series(temp_dir):
+    A função varre recursivamente `temp_dir`, lendo metadados (como
+    `SeriesDescription`, `ImageType` e `ProtocolName`) do primeiro arquivo .dcm
+    de cada subpasta.
+
+    Ela aplica um sistema de pontuação para classificar cada série,
+    priorizando imagens Axiais, Originais, e com palavras-chave relevantes
+    (ex: "TORAX", "ARTERIAL") enquanto penaliza fortemente imagens indesejadas
+    (ex: "SCOUT", "LOCALIZER", "BONE").
+
+    A principal característica é que ela não retorna apenas o *vencedor* com
+    a maior pontuação, mas todas as séries que atingem um *score* próximo
+    ao máximo (dentro de um `score_threshold`). Isso é crucial para lidar com
+    exames que possuem múltiplas aquisições válidas (ex: 'VOLUME STD' e
+    'VOLUME STD 2').
+
+    Args:
+        temp_dir (str): O caminho para a pasta raiz onde o ZIP foi extraído,
+                        contendo subpastas de séries DICOM.
+
+    Returns:
+        list[dict]: Uma lista de dicionários. Cada dicionário representa uma
+                    série vencedora e contém as chaves:
+                    - 'path' (str): O caminho absoluto para a pasta da série.
+                    - 'protocol_name' (str): O nome do protocolo extraído dos
+                                              metadados DICOM.
+    Exits:
+        sys.exit(1): Se nenhuma pasta com arquivos .dcm válidos for encontrada,
+                     ou se nenhuma série atingir um score viável.
     """
-    Analisa a pasta temporária descompactada, lê os metadados DICOM e seleciona
-    a série mais provável de ser a aquisição principal para segmentação,
-    baseado em palavras-chave e número de arquivos.
-    """
+
+
     logging.info(f"🔎 Analisando séries dentro de '{temp_dir}' para seleção inteligente...")
     
     candidate_series = [] # Lista para guardar as informações das séries encontradas
@@ -51,18 +98,23 @@ def find_best_series(temp_dir):
         # Lê os metadados do PRIMEIRO arquivo DICOM da pasta para análise
         first_dcm_path = os.path.join(root, dcm_files[0])
         try:
-            # `stop_before_pixels=True` acelera a leitura, pois só queremos o cabeçalho
+            # `stop_before_pixels=True` acelera a leitura
             ds = pydicom.dcmread(first_dcm_path, stop_before_pixels=True)
             
-            series_description = ds.get("SeriesDescription", "").upper() # Pega a descrição em maiúsculas
-            image_type = ds.get("ImageType", []) # Pega o tipo de imagem (pode ter múltiplos valores)
+            series_description = ds.get("SeriesDescription", "").upper()
+            image_type = ds.get("ImageType", [])
+            
+            # Lê o Protocol Name para diferenciação futura
+            protocol_name = ds.get("ProtocolName", "Protocolo_Nao_Encontrado")
             
             # Guarda as informações desta série candidata
             candidate_series.append({
                 "path": root,
                 "file_count": file_count,
                 "description": series_description,
-                "image_type": image_type
+                "image_type": image_type,
+                "protocol_name": str(protocol_name), 
+                "score": 0 
             })
             
         except Exception as e:
@@ -73,8 +125,7 @@ def find_best_series(temp_dir):
         logging.error("❌ Nenhuma pasta com arquivos .dcm válidos foi encontrada no ZIP.")
         sys.exit(1)
 
-    # --- LÓGICA DE PONTUAÇÃO ---
-    best_series = None
+    # --- LÓGICA DE PONTUAÇÃO  ---
     highest_score = -float('inf') # Começa com a menor pontuação possível
 
     # Palavras-chave de prioridade (pontuação positiva)
@@ -104,133 +155,270 @@ def find_best_series(temp_dir):
         if "AXIAL" in img_type:
             score += 15 # Prioridade alta para axial
 
-        # Bônus por ter muitas imagens (funciona como desempate)
-        score += series["file_count"] / 100.0 # Um pequeno bônus por número de arquivos
+        # Bônus por ter mais imagens (funciona como desempate)
+        score += series["file_count"] / 100.0 # Um pequeno bônus
         
+        series["score"] = score # Salva o score na série
         logging.info(f"    - Série '{os.path.basename(series['path'])}' (Desc: '{desc}') - Pontuação: {score:.2f}")
 
-        # Atualiza a melhor série encontrada se a pontuação atual for maior
+        # Atualiza a maior pontuação encontrada
         if score > highest_score:
             highest_score = score
-            best_series = series
 
-    if not best_series:
-        logging.error("❌ Não foi possível determinar a melhor série para processamento.")
+    # Em vez de pegar UM vencedor, pegamos TODOS que empataram no topo.
+    # Definimos um "threshold" de vencedor. 
+    # (Ex: Se o max_score for 27.5, queremos pegar tudo acima de 27.0)
+    # Usamos 1 ponto de tolerância para pegar flutuações de file_count
+    score_threshold = highest_score - 1.0 
+    
+    relevant_series_list = []
+    for series in candidate_series:
+        if series["score"] >= score_threshold:
+            relevant_series_list.append({
+                "path": series['path'],
+                "protocol_name": series['protocol_name']
+            })
+
+    if not relevant_series_list:
+        logging.error("❌ Não foi possível determinar a melhor série para processamento (score muito baixo).")
         sys.exit(1)
 
-    logging.info(f"🏆 Série principal selecionada (Score: {highest_score:.2f}): '{best_series['path']}'")
-    return best_series['path'] # Retorna o caminho da pasta da melhor série
+    logging.info(f"🏆 {len(relevant_series_list)} série(s) selecionada(s) para processamento (Score >= {score_threshold:.2f}):")
+    for series in relevant_series_list:
+         logging.info(f"   -> {os.path.basename(series['path'])} (Protocolo: {series['protocol_name']})")
+         
+    return relevant_series_list # Retorna a LISTA de vencedores
 
 def run_command(command_list, log_message):
     """
-    Executa um comando externo (como dcm2niix ou TotalSegmentator) usando subprocess,
-    captura a saída e lida com possíveis erros de forma padronizada.
+    Executa um comando de subprocesso com logging robusto e tratamento de erros.
+
+    Esta é uma função *wrapper* para `subprocess.run()`. Ela padroniza a
+    execução de comandos externos (como `gdcmconv`, `dcm2niix`,
+    `TotalSegmentator`) no ambiente do Batch.
+
+    Recursos principais:
+    - Loga a `log_message` antes de iniciar.
+    - Captura e loga `stdout` e `stderr` do comando.
+    - Garante que as pastas de saída (`-o`) existam antes da execução.
+    - Limpa a pasta de saída do `dcm2niix` para evitar contaminação.
+    - Força o script a sair com `sys.exit(1)` se o comando falhar,
+      notificando o AWS Batch sobre a falha do Job.
 
     Args:
-        command_list (list): Uma lista de strings representando o comando e seus argumentos.
-        log_message (str): Mensagem a ser exibida no log antes de executar o comando.
+        command_list (list[str]): A lista de argumentos do comando.
+                                  (ex: ["dcm2niix", "-o", "./out", "./in"]).
+        log_message (str): Uma mensagem informativa para logar *antes* de
+                           executar o comando.
 
-    Raises:
-        SystemExit: Encerra o script se o comando falhar ou não for encontrado.
+    Returns:
+        None
+
+    Exits:
+        sys.exit(1): Se o comando retornar um código de saída não-zero
+                     (`CalledProcessError`) ou se o executável do comando
+                     não for encontrado no PATH (`FileNotFoundError`).
     """
     logging.info(log_message)
     try:
-        # Garante que as pastas de saída existam e estejam limpas antes de rodar os comandos.
-        # Isso evita que `dcm2niix` misture arquivos de execuções anteriores.
-        if command_list[0] == "dcm2niix":
-            output_folder = command_list[command_list.index("-o") + 1] # Pega o caminho da flag -o
-            if os.path.exists(output_folder): shutil.rmtree(output_folder)
-            os.makedirs(output_folder, exist_ok=True)
-        # Para o TotalSegmentator, apenas garantimos que a pasta exista.
-        elif command_list[0] == "TotalSegmentator":
+        # Garante que as pastas de saída existam e estejam limpas
+        
+        # Lógica unificada para achar a flag '-o' (output folder)
+        # Todos os nossos comandos (dcm2niix, TotalSegmentator, gdcmconv) vão usar -o
+        if "-o" in command_list:
             output_folder = command_list[command_list.index("-o") + 1]
-            os.makedirs(output_folder, exist_ok=True)
-
-        # Executa o comando. `check=True` faz o Python gerar um erro se o comando falhar.
-        # `capture_output=True` guarda a saída do comando em `result.stdout/stderr`.
-        # `text=True` decodifica a saída como texto. `encoding="utf-8"` ajuda com caracteres especiais.
+            
+            # Para dcm2niix e gdcmconv, que salvam arquivos, limpamos a pasta
+            if command_list[0] == "dcm2niix" or command_list[0] == "gdcmconv":
+                # Se for gdcmconv, a "pasta" é um arquivo, então pegamos o diretório
+                if command_list[0] == "gdcmconv":
+                    output_folder = os.path.dirname(output_folder)
+                
+                if os.path.exists(output_folder): 
+                    # Só limpa se for o dcm2niix (que cria a pasta)
+                    # O gdcmconv vai só adicionar arquivos nela
+                    if command_list[0] == "dcm2niix":
+                         shutil.rmtree(output_folder)
+                
+                os.makedirs(output_folder, exist_ok=True)
+            
+            # Para TotalSegmentator, só garantimos que exista
+            elif command_list[0] == "TotalSegmentator":
+                os.makedirs(output_folder, exist_ok=True)
+        
+            
+        # Executa o comando.
         result = subprocess.run(command_list, check=True, capture_output=True, text=True, encoding="utf-8")
         
-        # Se chegou aqui, o comando foi bem-sucedido.
         logging.info(f"✅ Sucesso: {command_list[0]}")
-        # Loga a saída padrão (mensagens normais) do comando, se houver.
         if result.stdout: logging.info(result.stdout)
-        # Loga a saída de erro (avisos) como WARNING, se houver.
         if result.stderr: logging.warning(result.stderr)
             
     except subprocess.CalledProcessError as e:
-        # O comando foi executado, mas retornou um erro (ex: dcm2niix não achou a pasta).
         logging.error(f"❌ Erro ao executar {command_list[0]} (Código de saída: {e.returncode}):")
-        if e.stdout: logging.info(e.stdout) # Mostra a saída normal que ocorreu antes do erro.
-        if e.stderr: logging.error(e.stderr) # Mostra a mensagem de erro específica.
-        sys.exit(1) # Encerra o script.
+        if e.stdout: logging.info(e.stdout) 
+        if e.stderr: logging.error(e.stderr) 
+        sys.exit(1) 
     except FileNotFoundError:
-        # O comando nem sequer foi encontrado no sistema (ex: dcm2niix não está no PATH).
         logging.error(f"❌ ERRO: Comando '{command_list[0]}' não encontrado.")
         logging.error("   Verifique se a ferramenta está instalada e se o PATH do sistema está configurado corretamente.")
         sys.exit(1)
     except Exception as e:
-        # Captura qualquer outro erro inesperado durante a execução do subprocesso.
-        logging.error(f"❌ Erro inesperado ao executar {command_list[0]}: {e}")
+        logging.error(f"❌ Erro inesperado ao executar {command_list[0]}: {e}", exc_info=True)
         sys.exit(1)
 
- # ===============================
-# FUNÇÃO PRINCIPAL (MAIN) - VERSÃO DE NUVEM
+
+def sanitize_foldername(name):
+    """
+    Limpa e padroniza uma string para ser um nome de pasta seguro.
+
+    Remove caracteres ilegais em sistemas de arquivos e no S3
+    (ex: '<', '>', ':', '/', '\', '|', '?', '*'), substitui espaços
+    por underscores (`_`), remove `.` ou `_` do início/fim e converte
+    o resultado para maiúsculas.
+
+    Isso garante que o `ProtocolName` possa ser usado com segurança como
+    parte de um caminho de pasta ou chave S3.
+
+    Args:
+        name (str): A string de entrada (ex: "TORAX / C/ CONTRASTE").
+
+    Returns:
+        str: A string limpa (ex: "TORAX_C_CONTRASTE"). Retorna
+             "Protocolo_Desconhecido" se a entrada não for uma string
+             ou se a limpeza resultar em uma string vazia.
+    """
+    if not isinstance(name, str):
+        logging.warning(f"  Nome do protocolo não é string ({name}), usando nome padrão.")
+        return "Protocolo_Desconhecido"
+        
+    logging.debug(f"  Sanitizing name: '{name}'")
+    illegal_chars = ['<', '>', ':', '"', '/', '\\', '|', '?', '*']
+    safe_name = str(name)
+    for char in illegal_chars:
+        safe_name = safe_name.replace(char, '')
+    safe_name = safe_name.replace(' ', '_')
+    safe_name = safe_name.strip('._')
+    if not safe_name:
+        logging.warning("  Nome do protocolo ficou vazio após limpeza, usando nome padrão.")
+        return "Protocolo_Desconhecido"
+    return safe_name.upper() # Padroniza para maiúsculas
+
+
+def get_rois_for_protocol(protocol_name_str):
+    """
+        Define a lista de ROIs para segmentação com base no nome do protocolo.
+
+        Esta função aplica a lógica de negócio principal do pipeline: decidir
+        *quais* estruturas anatômicas devem ser segmentadas.
+
+        Lógica Atual:
+        - Se o protocolo contiver "LOMBAR", "LUMBAR" ou "ABDOME", segmenta
+        apenas a `"aorta"`.
+        - Para todos os outros casos (assumidos como torácicos ou de corpo
+        inteiro), segmenta os 3 vasos principais: `"aorta"`,
+        `"brachiocephalic_trunk"` e `"subclavian_artery_left"`.
+
+        Args:
+            protocol_name_str (str): O nome do protocolo extraído dos
+                                    metadados DICOM (ex: "ANGIO TORAX").
+
+        Returns:
+            list[str]: Uma lista de strings, onde cada string é um ID de ROI
+                    válido para o comando `TotalSegmentator --roi_subset`.
+        """
+    logging.info(f"  Definindo ROIs para o protocolo: '{protocol_name_str}'")
+    
+    pn_upper = protocol_name_str.upper()
+
+    # Verifica por palavras-chave de "Lombar" ou "Abdome"
+    if "LOMBAR" in pn_upper or "LUMBAR" in pn_upper or "ABDOME" in pn_upper:
+        logging.info(f"  -> Protocolo identificado como Lombar/Abdome. Segmentando apenas Aorta.")
+        return ["aorta"]
+        
+    # Se não for Lombar/Abdome, assume que é Torácico por padrão
+    logging.info(f"  -> Protocolo Torácico/Padrão. Segmentando Aorta + Troncos.")
+    return [
+        "aorta", 
+        "brachiocephalic_trunk", 
+        "subclavian_artery_left"
+    ]
+
+# ===============================
+# FUNÇÃO PRINCIPAL (MAIN) - VERSÃO MULTI-SÉRIE
 # ===============================
 def main():
     """
-    Orquestra o pipeline completo (rodando dentro do AWS Batch):
-    1. Lê os caminhos de S3 das Variáveis de Ambiente.
-    2. Baixa o ZIP anonimizado do S3.
-    3. Descompacta e Encontra a Melhor Série.
-    4. Converte para NIfTI (dcm2niix).
-    5. Segmenta (TotalSegmentator).
-    6. Faz o upload das máscaras de segmentação para o S3.
-    7. Limpa tudo.
+    Orquestra o pipeline completo de segmentação no AWS Batch.
+
+    Fluxo de Execução:
+    1.  **Leitura de ENV:** Lê as variáveis de ambiente injetadas pelo
+        AWS Batch (ex: `INPUT_S3_KEY`, `OUTPUT_S3_BUCKET`, `EVENT_BUS_NAME`).
+    2.  **Download e Extração:** Baixa o arquivo ZIP do S3 de entrada e
+        o descompacta no sistema de arquivos efêmero (`/tmp`).
+    3.  **Seleção de Séries:** Chama `find_relevant_series_list()` para
+        identificar todas as séries válidas para processamento.
+    4.  **Loop de Processamento (por série):**
+        a.  Chama `gdcmconv` (via `run_command`) para descomprimir cada
+            arquivo .dcm da série (ex: de JPEG-LS para raw).
+        b.  Chama `dcm2niix` (via `run_command`) para converter a pasta de
+            DICOMs descomprimidos em um único arquivo NIfTI (.nii.gz).
+        c.  Chama `get_rois_for_protocol()` para definir as ROIs com base
+            no `ProtocolName` da série.
+        d.  Chama `TotalSegmentator` (via `run_command`) para gerar as
+            máscaras de segmentação NIfTI para as ROIs solicitadas.
+        e.  Faz o upload das máscaras NIfTI geradas para o S3 de saída,
+            em uma subpasta nomeada com o `safe_protocol_name`
+            (ex: `.../resultados/segmentacoes/NOME_DO_PROTOCOLO/aorta.nii.gz`).
+    5.  **Notificação:** Se pelo menos um arquivo foi salvo, dispara um
+        único evento "SegmentacaoProntaParaAnalise" para o EventBridge,
+        contendo o caminho *raiz* das segmentações no S3.
+    6.  **Limpeza:** O bloco `finally` garante que todo o conteúdo em `/tmp`
+        seja removido, liberando espaço em disco, mesmo que ocorra um erro.
+
+    Exits:
+        sys.exit(1): Se qualquer etapa crítica falhar (ex: falha na leitura
+                     das ENVs, falha em `run_command`, ou se nenhum arquivo
+                     de segmentação for gerado no final).
     """
-    logging.info("--- INICIANDO JOB DE SEGMENTAÇÃO NO AWS BATCH ---")
+    logging.info("--- INICIANDO JOB DE SEGMENTAÇÃO NO AWS BATCH (MODO MULTI-SÉRIE) ---")
 
     # --- 1. LER O "ENVELOPE" (Variáveis de Ambiente) ---
     try:
-        # A Lambda 2 (Anonimizador) que vai "preencher" isso para nós
         input_bucket = os.environ['INPUT_S3_BUCKET']
         input_key = os.environ['INPUT_S3_KEY']
         output_bucket = os.environ['OUTPUT_S3_BUCKET']
         exame_type = os.environ['EXAME_TYPE']
         event_bus_name = os.environ['EVENT_BUS_NAME']
         exame_id = os.environ['EXAME_ID']
-       
+        
     except KeyError as e:
         logging.error(f"❌ ERRO CRÍTICO: Variável de ambiente não definida: {e}! O Job não pode continuar.")
         logging.error(" Verifique a configuração do 'Transformador de Entrada' no EventBridge.")
         sys.exit(1)
 
-    # --- GERAR O CAMINHO DE SAÍDA DINÂMICO ---
-    # Pega o diretório do arquivo ZIP de entrada
-    # Ex: "pasta/hash123"
+    # --- GERAR O CAMINHO DE SAÍDA (PASTA RAIZ) ---
     input_directory = os.path.dirname(input_key)
-
-        # Cria o prefixo de saída dentro desse mesmo diretório
     # Ex: "pasta/hash123/resultados/segmentacoes"
-    output_prefix = os.path.join(input_directory, "resultados", "segmentacoes")
-
-    logging.info(f"Caminho de saída dinâmico definido para: s3://{output_bucket}/{output_prefix}/")
+    # Esta é a pasta PAI que será enviada ao Analisador
+    output_prefix_root = os.path.join(input_directory, "resultados", "segmentacoes")
+    logging.info(f"Pasta raiz de saída definida para: s3://{output_bucket}/{output_prefix_root}/")
 
     # --- 2. DEFINIR CAMINHOS DE TRABALHO TEMPORÁRIOS ---
-    # (Dentro do contêiner Docker, tudo acontece na pasta /tmp/)
     zip_filename = os.path.basename(input_key)
     temp_zip_path = f"/tmp/{zip_filename}"
-    temp_dicom_dir = "/tmp/dicom_work"
-    temp_nifti_dir = "/tmp/nifti_output"
-    temp_segmentation_dir = "/tmp/segmentation_output"
-    output_nifti_name = "converted_image"
-
-    nifti_file_path = os.path.join(temp_nifti_dir, output_nifti_name + ".nii.gz")
+    temp_dicom_dir = "/tmp/dicom_work" # Onde o ZIP é extraído
+    
+    # Pastas que serão RECRIADAS dentro do loop
+    temp_nifti_base_dir = "/tmp/nifti_output"
+    temp_segmentation_base_dir = "/tmp/segmentation_output"
+    temp_decompressed_base_dir = "/tmp/decompressed" # <-- NOVO para gdcmconv
 
     # Garante que as pastas temporárias estejam limpas
     if os.path.exists(temp_dicom_dir): shutil.rmtree(temp_dicom_dir)
-    if os.path.exists(temp_nifti_dir): shutil.rmtree(temp_nifti_dir)
-    if os.path.exists(temp_segmentation_dir): shutil.rmtree(temp_segmentation_dir)
+    if os.path.exists(temp_nifti_base_dir): shutil.rmtree(temp_nifti_base_dir)
+    if os.path.exists(temp_segmentation_base_dir): shutil.rmtree(temp_segmentation_base_dir)
+    if os.path.exists(temp_decompressed_base_dir): shutil.rmtree(temp_decompressed_base_dir) # <-- NOVO
     os.makedirs(temp_dicom_dir, exist_ok=True)
     
     try:
@@ -244,61 +432,142 @@ def main():
             zip_ref.extractall(temp_dicom_dir)
         logging.info("✅ Descompactação concluída!")
 
-        # --- ETAPA 2: Encontrar a Série Principal ---
-        best_series_folder = find_best_series(temp_dicom_dir)
-        if best_series_folder is None: sys.exit(1)
-
-        # --- ETAPA 3: Converter DICOM -> NIfTI ---
-        dcm2niix_cmd = [
-            "dcm2niix", "-z", "y",
-            "-o", temp_nifti_dir,
-            "-f", output_nifti_name,
-            best_series_folder
-        ]
-        run_command(dcm2niix_cmd, "🔄 Convertendo DICOM para NIfTI (dcm2niix)...")
-
-        # --- ETAPA 4: Rodar o TotalSegmentator ---
-        nifti_file_path = os.path.join(temp_nifti_dir, output_nifti_name + ".nii.gz")
-        if not os.path.exists(nifti_file_path):
-            raise Exception(f"Arquivo NIfTI não encontrado em: {nifti_file_path}")
+        # --- ETAPA 2: Encontrar TODAS as Séries Relevantes ---
+        # (Chamando a função do Passo 2)
+        list_of_series_to_process = find_relevant_series_list(temp_dicom_dir)
         
-        rois_de_interesse = [
-            "aorta", "brachiocephalic_trunk", "subclavian_artery_left"
-        ]
-        totalseg_cmd = [
-            "TotalSegmentator", 
-            "-i", nifti_file_path,
-            "-o", temp_segmentation_dir, # Salva na pasta temporária
-            "--fast",
-            "--roi_subset"
-        ] + rois_de_interesse
-        run_command(totalseg_cmd, "🚀 Rodando TotalSegmentator...")
+        if not list_of_series_to_process:
+             # A própria find_relevant_series_list já dá sys.exit(1) se não achar nada
+             logging.error("Nenhuma série retornada. Encerrando.")
+             sys.exit(1)
+        
+        logging.info(f"🚀 Iniciando loop de processamento para {len(list_of_series_to_process)} séries...")
 
-        # --- ETAPA 5: Upload dos Resultados (As Máscaras) ---
-        logging.info(f"📤 Fazendo upload das segmentações para s3://{output_bucket}/{output_prefix}/")
+        # --- INÍCIO DO LOOP PRINCIPAL ---
+        files_uploaded_count_total = 0
         
-        
-        files_uploaded_count = 0
-        for filename in os.listdir(temp_segmentation_dir):
-            if filename.endswith(".nii.gz"):
-                local_file_path = os.path.join(temp_segmentation_dir, filename)
-                output_s3_key = os.path.join(output_prefix, filename)
-                
-                s3_client.upload_file(local_file_path, output_bucket, output_s3_key)
-                logging.info(f"  -> Upload de '{filename}' concluído.")
-                files_uploaded_count += 1
-        
-        if files_uploaded_count == 0:
-            logging.warning("⚠️ Nenhum arquivo  foi encontrado.")
+        for i, series_info in enumerate(list_of_series_to_process):
+            
+            series_path = series_info['path']
+            protocol_name = series_info['protocol_name']
 
+            # --- ETAPA 2.5: Descomprimir a Série (Correção JPEG-LS) ---
+            
+            logging.info(f"🔄 [Série {i+1}] Descomprimindo arquivos DICOM (pode demorar)...")
+            
+            # Pasta de saída para os arquivos descompactados
+            temp_decompressed_dir = os.path.join(temp_decompressed_base_dir, f"series_{i}") 
+            os.makedirs(temp_decompressed_dir, exist_ok=True) # Garante que a pasta PAI exista
+
+            file_count = 0
+            # Agora, fazemos o loop em todos os arquivos da pasta da série
+            for root, _, files in os.walk(series_path):
+                for file in files:
+                    if file.lower().endswith('.dcm'):
+                        file_count += 1
+                        input_file_path = os.path.join(root, file)
+                        output_file_path = os.path.join(temp_decompressed_dir, file) # Salva com o mesmo nome
+                        
+                        gdcm_cmd = [
+                            "gdcmconv",
+                            "--raw", # Converte para 'raw' (sem compressão)
+                            "-i", input_file_path,   # Flag de input
+                            "-o", output_file_path   # Flag de output
+                        ]
+                        # Roda o comando para CADA arquivo
+                        run_command(gdcm_cmd, f"🔄 [Série {i+1}] Descomprimindo {file}...")
+            
+            logging.info(f"✅ [Série {i+1}] Descompressão concluída. {file_count} arquivos processados.")
+            # --- FIM DA NOVA ETAPA ---
+
+            
+            # --- PONTO-CHAVE: Usa a função do Passo 1 ---
+            safe_protocol_name = sanitize_foldername(protocol_name) # Ex: "COLUNA_TORACICA"
+            
+            logging.info(f"--- [SÉRIE {i+1}/{len(list_of_series_to_process)}] Processando: {safe_protocol_name} ---")
+
+            # Define caminhos temporários ÚNICOS para esta iteração
+            current_nifti_dir = os.path.join(temp_nifti_base_dir, f"series_{i}")
+            current_seg_dir = os.path.join(temp_segmentation_base_dir, f"series_{i}")
+            output_nifti_name = "converted_image"
+            nifti_file_path = os.path.join(current_nifti_dir, output_nifti_name + ".nii.gz")
+
+            # --- ETAPA 3 (LOOP): Converter DICOM -> NIfTI ---
+            dcm2niix_cmd = [
+                "dcm2niix", "-z", "y",
+                "-o", current_nifti_dir,      
+                "-f", output_nifti_name,
+                temp_decompressed_dir        
+            ]
+            run_command(dcm2niix_cmd, f"🔄 [Série {i+1}] Convertendo DICOM para NIfTI (dcm2niix)...")
+
+            # --- ETAPA 4 (LOOP): Rodar o TotalSegmentator ---
+            if not os.path.exists(nifti_file_path):
+                logging.error(f"Arquivo NIfTI não encontrado em: {nifti_file_path}. Pulando esta série.")
+                continue
+            
+            # --- PONTO-CHAVE: Define os ROIs dinamicamente (Função do Passo 1) ---
+            rois_de_interesse = get_rois_for_protocol(protocol_name)
+            
+            logging.info(f"  [Série {i+1}] Segmentando {len(rois_de_interesse)} ROIs: {rois_de_interesse}")
+            
+            totalseg_cmd = [
+                "TotalSegmentator", 
+                "-i", nifti_file_path,
+                "-o", current_seg_dir, # Pasta de saída de segmentação única
+                "--fast",
+                "--roi_subset"
+            ] + rois_de_interesse
+            run_command(totalseg_cmd, f"🚀 [Série {i+1}] Rodando TotalSegmentator...")
+
+            # --- ETAPA 5 (LOOP): Upload dos Resultados (As Máscaras) ---
+            
+            # Define a subpasta de saída no S3 baseada no Protocol Name
+            # Ex: ".../segmentacoes/COLUNA_TORACICA/"
+            output_s3_key_prefix = os.path.join(output_prefix_root, safe_protocol_name)
+            
+            # Adiciona log para ver se os.listdir(current_seg_dir) está vazio
+            try:
+                segmentation_files = os.listdir(current_seg_dir)
+                logging.info(f"📤 [Série {i+1}] Encontrados {len(segmentation_files)} arquivos de segmentação. Fazendo upload para s3://{output_bucket}/{output_s3_key_prefix}/")
+            except FileNotFoundError:
+                logging.warning(f"⚠️ Pasta de segmentação não foi criada: {current_seg_dir}. Nenhum arquivo para upload.")
+                continue # Pula para a próxima série do loop
+
+            files_uploaded_this_series = 0
+            try:
+                for filename in segmentation_files: # Usa a variável que já lemos
+                    if filename.endswith(".nii.gz"):
+                        local_file_path = os.path.join(current_seg_dir, filename)
+                        # Sobe o arquivo para a subpasta (ex: ".../COLUNA_TORACICA/aorta.nii.gz")
+                        output_s3_key = os.path.join(output_s3_key_prefix, filename)
+                        
+                        s3_client.upload_file(local_file_path, output_bucket, output_s3_key)
+                        logging.info(f"  -> Upload de '{filename}' para '{safe_protocol_name}' concluído.")
+                        files_uploaded_this_series += 1
+            except Exception as e:
+                logging.error(f"  -> ❌ Erro durante o upload da série {safe_protocol_name}: {e}")
+
+            
+            if files_uploaded_this_series == 0:
+                logging.warning(f"⚠️ Nenhuma segmentação .nii.gz foi gerada ou salva para a série '{safe_protocol_name}'.")
+            
+            files_uploaded_count_total += files_uploaded_this_series
+            logging.info(f"--- [SÉRIE {i+1}/{len(list_of_series_to_process)}] Concluída ---")
+        
         # --- FIM DO LOOP ---
 
-        # --- ETAPA 5.5: Disparar Evento (Refatorado - Envia a PASTA) ---
-        logging.info("📤 Disparando evento 'SegmentacaoProntaParaAnalise'...")
-        
-     
-        uri_da_pasta_de_segmentacao = f"s3://{output_bucket}/{output_prefix}/"
+        if files_uploaded_count_total == 0:
+            logging.error("❌ O pipeline rodou, mas NENHUM arquivo de segmentação foi gerado ou salvo no S3.")
+            sys.exit(1) # Falha o job se nada foi salvo
 
+        # --- ETAPA 5.5: Disparar Evento (Igual a antes) ---
+        # O evento aponta para a pasta RAIZ das segmentações.
+        # O Analisador será responsável por listar o conteúdo desta pasta.
+        logging.info("📤 Disparando evento 'SegmentacaoProntaParaAnalise' (apontando para a pasta raiz)...")
+        
+        # Ex: "s3://radiolytics-dev-v1/cliente/output/anonimizado/YYYY/MM/DD/EXAM_ID/resultados/segmentacoes/"
+        uri_da_pasta_de_segmentacao = f"s3://{output_bucket}/{output_prefix_root}/"
         
         next_payload = {
             "EXAME_ID": exame_id,
@@ -324,13 +593,13 @@ def main():
         # --- ETAPA 6: Limpeza Final ---
         logging.info(f"🧹 Limpando pastas de trabalho temporárias...")
         if os.path.exists(temp_dicom_dir): shutil.rmtree(temp_dicom_dir)
-        if os.path.exists(temp_nifti_dir): shutil.rmtree(temp_nifti_dir)
-        if os.path.exists(temp_segmentation_dir): shutil.rmtree(temp_segmentation_dir)
+        if os.path.exists(temp_nifti_base_dir): shutil.rmtree(temp_nifti_base_dir)
+        if os.path.exists(temp_segmentation_base_dir): shutil.rmtree(temp_segmentation_base_dir)
         if os.path.exists(temp_zip_path): os.remove(temp_zip_path)
+        if os.path.exists(temp_decompressed_base_dir): shutil.rmtree(temp_decompressed_base_dir) # <-- NOVO
 
-    logging.info("🎉 Pipeline de segmentação concluído com sucesso!")
+    logging.info(f"🎉 Pipeline de segmentação (multi-série) concluído com sucesso! {files_uploaded_count_total} arquivos salvos.")
 
 # --- Ponto de Entrada do Script ---
 if __name__ == "__main__":
     main()
-   
