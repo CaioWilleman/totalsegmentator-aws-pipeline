@@ -1,91 +1,113 @@
-# Pipeline de Segmentação DICOM com TotalSegmentator
 
-## 📖 Descrição
+# 🎯 Pipeline de Segmentação - AWS Batch
 
-Este script Python (`converter.py`) automatiza o processo de conversão de exames DICOM (provenientes de um arquivo `.zip` anonimizado) para o formato NIfTI e, em seguida, executa o `TotalSegmentator` para gerar máscaras de segmentação de estruturas anatômicas específicas.
+Este repositório contém o script Python (`converter.py`) que atua como o "cérebro" de um job de segmentação de imagens médicas no **AWS Batch**.
 
-Ele foi projetado para funcionar em conjunto com o output do `anonymizer_final.py`, que gera arquivos ZIP contendo múltiplas séries DICOM anonimizadas.
-
-## ✨ Funcionalidades Principais
-
--   **Entrada via ZIP:** Processa um único arquivo `.zip` contendo um exame DICOM anonimizado.
--   **Seleção Inteligente de Série:** Descompacta o ZIP e analisa as séries DICOM internas, selecionando automaticamente a série mais provável de ser a aquisição principal (baseado em palavras-chave como "AXIAL", "TORAX", "P.MOLES" e número de imagens).
--   **Conversão DICOM -> NIfTI:** Utiliza a ferramenta `dcm2niix` (que deve estar instalada e no PATH do sistema) para converter a série selecionada para o formato `.nii.gz`.
--   **Execução do TotalSegmentator:** Chama o `TotalSegmentator` (que deve estar instalado no ambiente Python) para segmentar o arquivo NIfTI gerado.
-    -   **Otimizado:** Utiliza as flags `--fast` (modelo mais rápido) e `--roi_subset` (segmenta apenas ROIs específicas) para reduzir o tempo de processamento e o consumo de memória.
--   **Organização:** Salva os arquivos NIfTI intermediários e as máscaras de segmentação finais em subpastas dentro de `output/`.
--   **Limpeza Automática:** Apaga a pasta temporária usada para descompactar os DICOMs ao final do processo.
--   **Logging Detalhado:** Registra todas as etapas, seleções, comandos executados e erros em um arquivo de log com timestamp (ex: `segmentador_YYYY-MM-DD_HH-MM-SS.log`).
-
-## 📂 Estrutura Esperada
-
-```
-TOTALSEGMENTATOR/
-├── .venv/                  # Ambiente virtual isolado do Python
-├── output/                 # Pasta principal para os resultados
-│   ├── img-ANON/           # Onde o arquivo NIfTI convertido é salvo
-│   │   └── converted_image.nii.gz
-│   └── output_ANON/        # Onde as máscaras de segmentação (.nii.gz) são salvas
-├── temp_dicom_work/        # Pasta temporária criada e apagada durante a execução
-├── converter.py            # O script principal deste pipeline
-├── requirements.txt        # Lista de dependências Python
-└── README.md               # Este manual
-```
-*(Nota: A pasta `input/` dos testes anteriores não é mais necessária, pois o script agora lê o caminho do ZIP diretamente do código).*
-
-## ⚙️ Pré-requisitos e Instalação
-
-1.  **Python:** Versão 3.11 ou 3.12 (recomendado).
-2.  **dcm2niix:** A ferramenta `dcm2niix.exe` deve estar instalada e o caminho para ela deve estar adicionado à variável de ambiente `PATH` do Windows. (Veja [aqui](https://github.com/rordenlab/dcm2niix/releases) para download).
-3.  **TotalSegmentator:** A biblioteca `TotalSegmentator` deve estar instalada no ambiente Python.
-4.  **Dependências Python:** `pydicom` e `nibabel`.
-
-### Passos de Setup
-
-1.  **Clone ou baixe este projeto.**
-
-2.  **Crie e ative um ambiente virtual DENTRO da pasta `TOTALSEGMENTATOR`:**
-    ```bash
-    cd caminho/para/TOTALSEGMENTATOR
-    py -3.12 -m venv .venv 
-    .\.venv\Scripts\activate
-    ```
-
-3.  **Instale as dependências:**
-    ```bash
-    # Primeiro, instale o TotalSegmentator (que traz muitas outras dependências)
-    pip install TotalSegmentator
-
-    # Depois, instale as libs que usamos diretamente no script
-    pip install pydicom nibabel
-    
-    # Crie o requirements.txt (opcional, mas bom para registrar)
-    pip freeze > requirements.txt 
-    ```
-
-## 🚀 Como Usar
-
-1.  **Configure o Caminho do ZIP:**
-    -   Abra o script `converter.py`.
-    -   Na seção `CONFIGURAÇÕES PRINCIPAIS`, edite a variável `zip_input_file` para apontar para o caminho **completo** do arquivo `.zip` anonimizado que você deseja processar (ex: `Exame_01.zip` gerado pelo `anonymizer_final.py`).
-    -   (Opcional) Ajuste `nifti_output` e `segmentation_output` se desejar salvar os resultados em locais diferentes.
-
-2.  **Execute o Script:**
-    -   Abra um terminal na pasta `TOTALSEGMENTATOR`.
-    -   Ative o ambiente virtual (`.\.venv\Scripts\activate`).
-    -   Execute o script:
-        ```bash
-        python converter.py
-        ```
-
-O script irá descompactar, analisar, converter e segmentar o exame. Acompanhe o progresso pelo terminal e pelo arquivo de log gerado.
-
-## 📦 Arquivos Gerados
-
--   **`output/img-ANON/converted_image.nii.gz`:** O arquivo NIfTI da série principal selecionada.
--   **`output/output_ANON/`:** Pasta contendo os arquivos `.nii.gz` das máscaras de segmentação para as ROIs especificadas (aorta, etc.).
--   **`segmentador_YYYY-MM-DD_HH-MM-SS.log`:** O registro detalhado da execução.
+O script é projetado para ser **event-driven** (orientado a eventos). Ele é iniciado por um evento (geralmente do AWS EventBridge) que fornece os detalhes de um exame DICOM. Sua responsabilidade é baixar o exame, processá-lo, segmentar estruturas anatômicas de interesse e notificar o próximo serviço no pipeline.
 
 ---
 
-É isso! Agora seu pipeline de segmentação também está super bem documentado. Qualquer um consegue entender e usar. Trabalho de mestre, chefe!
+## ⚙️ Arquitetura e Fluxo de Trabalho
+
+O script orquestra um pipeline complexo que é executado dentro de um contêiner do AWS Batch. O fluxo de trabalho para cada execução é o seguinte:
+
+1.  **Recebimento do Job:** O script é iniciado e lê suas "ordens" a partir de **Variáveis de Ambiente** injetadas pelo AWS Batch (ex: `INPUT_S3_KEY`, `OUTPUT_S3_BUCKET`).
+2.  **Download e Extração:** Baixa o arquivo `.zip` do exame (vindo do S3) para o armazenamento efêmero `/tmp`.
+3.  **Seleção Inteligente:** A função `find_relevant_series_list` varre todas as séries DICOM extraídas e aplica uma **heurística de pontuação** para encontrar as séries mais relevantes.
+4.  **Processamento Multi-Série:** O script **processa todas as séries "vencedoras"** que empataram na pontuação máxima (lidando com casos de múltiplas aquisições válidas).
+5.  **Descompressão (Robustez):** Para cada série, ele usa `gdcmconv` para descomprimir cada arquivo DICOM (ex: de JPEG-LS para *raw*), garantindo compatibilidade com as ferramentas seguintes.
+6.  **Conversão NIfTI:** Usa `dcm2niix` para converter a pasta de DICOMs descomprimidos em um único arquivo de volume 3D (`.nii.gz`).
+7.  **Definição de ROIs Dinâmicas:** A função `get_rois_for_protocol` lê o `ProtocolName` do DICOM e decide *o que* segmentar (ex: apenas "aorta" para exames lombares; 3 vasos para exames torácicos).
+8.  **Segmentação:** Executa `TotalSegmentator` (`--fast` e `--roi_subset`) no arquivo NIfTI para gerar as máscaras de segmentação.
+9.  **Upload Organizado:** Salva os arquivos de máscara (`.nii.gz`) no bucket S3 de saída, organizados em subpastas com base no `ProtocolName` (ex: `.../segmentacoes/NOME_PROTOCOLO/aorta.nii.gz`).
+10. **Notificação de Sucesso:** Ao final, dispara um **único evento** para o AWS EventBridge com o `DetailType` de "SegmentacaoProntaParaAnalise", informando ao próximo serviço (o "Analisador") que os resultados estão prontos na pasta S3 raiz.
+
+---
+
+## ✨ Funcionalidades Principais
+
+* **Processamento Multi-Série:** Capaz de lidar com "empates" e processar múltiplas séries válidas de um mesmo exame ZIP.
+* **Seleção Heurística:** Sistema de pontuação robusto para filtrar automaticamente séries indesejadas (localizadores, scouts, recons) e priorizar as corretas (axiais, originais).
+* **Robustez de Compressão:** Usa `gdcmconv` como uma etapa de pré-processamento para lidar com formatos de compressão DICOM problemáticos (como JPEG-LS).
+* **Segmentação Dinâmica:** Adapta a carga de trabalho (quais vasos segmentar) com base nos metadados do exame, economizando tempo de processamento.
+* **Orientado a Eventos:** Totalmente integrado ao ecossistema AWS, recebendo jobs e disparando eventos de conclusão para orquestração de pipelines.
+
+---
+
+## 🔧 Pré-requisitos e Dependências
+
+Este script foi projetado para rodar em um contêiner Docker (na imagem do AWS Batch), que deve ter todas as dependências instaladas.
+
+### Dependências Python (via `pip`)
+
+O script requer as seguintes bibliotecas Python:
+
+* `boto3`: Para interagir com os serviços da AWS (S3, EventBridge).
+* `pydicom`: Para ler os metadados dos arquivos DICOM.
+
+```bash
+pip install boto3 pydicom
+Ferramentas Externas (CLI)
+As seguintes ferramentas de linha de comando devem estar instaladas e acessíveis no PATH do contêiner:
+
+GDCM (gdcmconv): Essencial para a descompressão de arquivos DICOM.
+
+dcm2niix: Para converter séries DICOM em formato NIfTI.
+
+TotalSegmentator: Para realizar a segmentação de órgãos e vasos.
+
+🚀 Execução (AWS Batch)
+Este script não é feito para ser executado localmente. Ele é o ENTRYPOINT ou CMD da Definição de Job do AWS Batch.
+
+"Contrato" de Variáveis de Ambiente
+Para funcionar, o AWS Batch (ou o transformador de entrada do EventBridge) deve fornecer as seguintes variáveis de ambiente:
+
+INPUT_S3_BUCKET: O nome do bucket S3 onde o .zip de entrada está.
+
+INPUT_S3_KEY: O caminho completo (chave) para o arquivo .zip de entrada.
+
+OUTPUT_S3_BUCKET: O nome do bucket S3 de destino para salvar os resultados.
+
+EVENT_BUS_NAME: O nome do barramento de eventos do EventBridge para onde o evento de sucesso será enviado.
+
+EXAME_ID: Um identificador único para o exame (usado para o payload do evento de saída).
+
+EXAME_TYPE: O tipo de exame (usado para o payload do evento de saída).
+
+Estrutura de Saída (S3)
+O script salvará os arquivos de máscara no OUTPUT_S3_BUCKET seguindo esta estrutura, onde a pasta raiz (output_prefix_root) é derivada do caminho de entrada:
+
+s3://[OUTPUT_S3_BUCKET]/.../resultados/segmentacoes/
+
+├── [NOME_PROTOCOLO_1]/
+
+│ ├── aorta.nii.gz
+
+│ ├── brachiocephalic_trunk.nii.gz
+
+│ └── subclavian_artery_left.nii.gz
+
+└── [NOME_PROTOCOLO_2]/
+
+├── aorta.nii.gz
+
+├── brachiocephalic_trunk.nii.gz
+
+└── subclavian_artery_left.nii.gz
+
+Evento de Saída (EventBridge)
+Se for bem-sucedido, o script dispara um evento com o seguinte formato:
+
+Source: radiolytics.segmentator
+
+DetailType: SegmentacaoProntaParaAnalise
+
+Detail (Payload):
+
+JSON
+
+{
+  "EXAME_ID": "ID_DO_EXAME_123",
+  "URI_OF_SEGMENTED_FILES": "s3://[OUTPUT_S3_BUCKET]/.../resultados/segmentacoes/",
+  "EXAM_TYPE": "TIPO_DE_EXAME"
+}
