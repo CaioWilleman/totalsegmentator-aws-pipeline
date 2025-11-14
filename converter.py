@@ -47,6 +47,46 @@ logging.basicConfig(
     # ],
 )
 
+def handle_processing_failure(input_bucket, input_key, error_prefix, exame_id, error_message):
+    """
+    Trata uma falha no processamento, movendo o arquivo de 'output/'
+    para 'error/segmentador/' e, em seguida, falha o job do Batch.
+    """
+    logging.error(f"❌ FALHA CRÍTICA NO PROCESSAMENTO: {error_message}", exc_info=True)
+    try:
+        # Reconstrói o caminho de erro padronizado
+        zip_filename = os.path.basename(input_key)
+        hoje = datetime.now()
+        ano = hoje.strftime('%Y')
+        mes = hoje.strftime('%m')
+        dia = hoje.strftime('%d')
+        
+        # Cria a chave de erro: cliente/error/segmentador/ANO/MES/DIA/HASH/arquivo.zip
+        try: 
+            cliente_id = input_key.split('/')[0]
+        except Exception:
+            cliente_id = "Cliente Desconhecido"
+
+        error_key = os.path.join(cliente_id, error_prefix, "segmentador", ano, mes, dia, exame_id, zip_filename)
+        
+        logging.warning(f"🚚 Movendo arquivo com falha '{input_key}' para 's3://{input_bucket}/{error_key}'")
+        copy_source = {'Bucket': input_bucket, 'Key': input_key}
+        s3_client.copy_object(
+            Bucket=input_bucket,
+            CopySource=copy_source,
+            Key=error_key
+        )
+        # Deleta o arquivo da pasta 'output' (que era o 'input' deste script)
+        s3_client.delete_object(Bucket=input_bucket, Key=input_key)
+        logging.info("✅ Arquivo com falha movido para 'error' com sucesso.")
+    
+    except Exception as s3_error:
+        logging.error(f"🚨 CRÍTICO: FALHA AO MOVER O ARQUIVO para 'error'. Erro: {s3_error}", exc_info=True)
+        logging.error(f"O arquivo {input_key} pode estar preso na pasta 'output'.")
+    
+    # Esta é a parte crucial: falha o job do Batch após mover o arquivo
+    sys.exit(1)
+
 def find_relevant_series_list(temp_dir):
     """
     Identifica as séries DICOM mais relevantes para segmentação em um diretório.
@@ -123,15 +163,15 @@ def find_relevant_series_list(temp_dir):
 
     if not candidate_series:
         logging.error("❌ Nenhuma pasta com arquivos .dcm válidos foi encontrada no ZIP.")
-        sys.exit(1)
+        raise Exception("Nenhuma serie DICOM valida encontrada no ZIP")
 
     # --- LÓGICA DE PONTUAÇÃO  ---
     highest_score = -float('inf') # Começa com a menor pontuação possível
 
     # Palavras-chave de prioridade (pontuação positiva)
-    GOOD_KEYWORDS = ["ARTERIAL","SEM CONTRASTE","PRE CONTRASTE","TORAX/ABDOME", "TORAX", "THORAX", "CHEST", "ABDOMEN", "PELVIS", "MEDIASTINO", "BACIA P. MOLES", "SOFT", "PRE-CONTRASTE", "P.MOLES","ABDOME"]
+    GOOD_KEYWORDS = ["ARTERIAL","PM","SEM CONTRASTE","PRE CONTRASTE","TORAX/ABDOME", "TORAX", "THORAX", "CHEST", "ABDOMEN", "PELVIS", "MEDIASTINO", "BACIA P. MOLES", "SOFT", "PRE-CONTRASTE", "P.MOLES","ABDOME"]
     # Palavras-chave de exclusão (pontuação negativa muito alta)
-    BAD_KEYWORDS = ["COR","SCOUT","SAG", "LOCALIZER", "TOPOGRAM", "CALIBRATION", "P.OSSEA", "BONE", "DOSE", "SECONDARY", "MPR", "MIP", "RECON", "DERIVED"]
+    BAD_KEYWORDS = ["COR","SCOUT","SAG", "LOCALIZER", "TOPOGRAM", "CALIBRATION", "P.OSSEA", "BONE", "DOSE", "SECONDARY", "MPR", "MIP", "RECON", "DERIVED","OSSO","BONE"]
 
     logging.info("  Calculando pontuação para cada série candidata...")
     for series in candidate_series:
@@ -181,7 +221,7 @@ def find_relevant_series_list(temp_dir):
 
     if not relevant_series_list:
         logging.error("❌ Não foi possível determinar a melhor série para processamento (score muito baixo).")
-        sys.exit(1)
+        raise Exception("Nenhuma série relevante encontrada após pontuação (score muito baixo)")
 
     logging.info(f"🏆 {len(relevant_series_list)} série(s) selecionada(s) para processamento (Score >= {score_threshold:.2f}):")
     for series in relevant_series_list:
@@ -258,14 +298,14 @@ def run_command(command_list, log_message):
         logging.error(f"❌ Erro ao executar {command_list[0]} (Código de saída: {e.returncode}):")
         if e.stdout: logging.info(e.stdout) 
         if e.stderr: logging.error(e.stderr) 
-        sys.exit(1) 
+        raise e
     except FileNotFoundError:
         logging.error(f"❌ ERRO: Comando '{command_list[0]}' não encontrado.")
         logging.error("   Verifique se a ferramenta está instalada e se o PATH do sistema está configurado corretamente.")
-        sys.exit(1)
+        raise e
     except Exception as e:
         logging.error(f"❌ Erro inesperado ao executar {command_list[0]}: {e}", exc_info=True)
-        sys.exit(1)
+        raise e
 
 
 def sanitize_foldername(name):
@@ -391,6 +431,7 @@ def main():
         exame_type = os.environ['EXAME_TYPE']
         event_bus_name = os.environ['EVENT_BUS_NAME']
         exame_id = os.environ['EXAME_ID']
+        error_prefix = os.environ['ERROR_PREFIX']
         
     except KeyError as e:
         logging.error(f"❌ ERRO CRÍTICO: Variável de ambiente não definida: {e}! O Job não pode continuar.")
@@ -439,7 +480,7 @@ def main():
         if not list_of_series_to_process:
              # A própria find_relevant_series_list já dá sys.exit(1) se não achar nada
              logging.error("Nenhuma série retornada. Encerrando.")
-             sys.exit(1)
+             raise Exception("Nenhuma série retornada pela find_relevant_series_list")
         
         logging.info(f"🚀 Iniciando loop de processamento para {len(list_of_series_to_process)} séries...")
 
@@ -515,7 +556,6 @@ def main():
                 "TotalSegmentator", 
                 "-i", nifti_file_path,
                 "-o", current_seg_dir, # Pasta de saída de segmentação única
-                "--fast",
                 "--roi_subset"
             ] + rois_de_interesse
             run_command(totalseg_cmd, f"🚀 [Série {i+1}] Rodando TotalSegmentator...")
@@ -558,9 +598,7 @@ def main():
         # --- FIM DO LOOP ---
 
         if files_uploaded_count_total == 0:
-            logging.error("❌ O pipeline rodou, mas NENHUM arquivo de segmentação foi gerado ou salvo no S3.")
-            sys.exit(1) # Falha o job se nada foi salvo
-
+            raise Exception("O pipeline rodou, mas NENHUM arquivo de segmentação foi gerado ou salvo no S3.")
         # --- ETAPA 5.5: Disparar Evento (Igual a antes) ---
         # O evento aponta para a pasta RAIZ das segmentações.
         # O Analisador será responsável por listar o conteúdo desta pasta.
@@ -586,8 +624,8 @@ def main():
         logging.info("✅ Evento enviado para o Analisador.")
 
     except Exception as e:
-        logging.error(f"❌ Falha GERAL no processamento do Job. Erro: {e}", exc_info=True)
-        sys.exit(1) # Faz o Job do Batch falhar
+        msg = f"Falha GERAL no processamento do Job. Erro: {e}"
+        handle_processing_failure(input_bucket, input_key, error_prefix, exame_id, msg)
     
     finally:
         # --- ETAPA 6: Limpeza Final ---
