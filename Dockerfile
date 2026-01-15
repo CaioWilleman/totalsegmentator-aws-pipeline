@@ -24,8 +24,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 7. O Código
-COPY converter.py .
+COPY  totalseglocal.py .
 
 # 8. O Comando
-CMD ["python", "converter.py"] 
+CMD ["python", "totalseglocal.py"] 
 # (Trocamos para CMD como a gente já tinha alinhado)
