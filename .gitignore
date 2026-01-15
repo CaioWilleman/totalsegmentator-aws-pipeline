@@ -1,6 +1,7 @@
-venv
-input
-output
-.vscode
-*.log
-.env
+*
+*/
+
+!.gitignore
+!totalseglocal.py
+!readme.md
+!requirements.txt
